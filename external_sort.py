@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Callable, Optional  # noqa: UP035
 
@@ -58,6 +59,9 @@ def split_natural_runs(
         if previous == "":
             return paths
 
+        if not os.path.exists(temp_dir):
+            os.makedirs(temp_dir, exist_ok=True)
+
         path = temp_dir / f"run_{run_index}.txt"
         paths.append(path)
 
@@ -92,3 +96,6 @@ def split_natural_runs(
             outfile.close()
 
     return paths
+
+
+split_natural_runs(Path("test.txt"), Path("test_dir"))
