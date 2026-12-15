@@ -63,8 +63,7 @@ def parse_args():
         help="Максимальный размер одного блока в памяти в МБ (по умолчанию: 10)",
     )
 
-    args = parser.parse_args()
-    return args
+    return parser.parse_args()
 
 
 def main():
