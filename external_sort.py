@@ -1,22 +1,32 @@
+﻿"""Внешняя сортировка TXT и CSV."""
+
 import csv
-from contextlib import closing
-from operator import itemgetter
+import heapq
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
+from shutil import copyfileobj
+from sys import getsizeof
 from tempfile import TemporaryDirectory
-from typing import Callable, Optional  # noqa: UP035
+from typing import Callable, Iterable
+
+PathType = str | Path
+Source = PathType | Iterable[PathType]
+Key = Callable | str | int | None
+DEFAULT_BLOCK = 10 * 1024 * 1024
 
 
 def read_records(src: Path):
     """Последовательно возвращает записи из TXT или CSV."""
-    with open(src, "r", encoding="utf-8", newline="") as infile:
+    with src.open("r", encoding="utf-8", newline="") as infile:
         if src.suffix.lower() == ".csv":
-            reader = csv.reader(infile, delimiter=";")
-            yield from reader
-
+            yield from csv.reader(infile, delimiter=";")
         elif src.suffix.lower() == ".txt":
             for line in infile:
                 yield line.rstrip("\r\n")
-
         else:
             raise ValueError("Неподдерживаемый формат файла")
 
@@ -24,168 +34,371 @@ def read_records(src: Path):
 def write_record(outfile, record, file_format: str) -> None:
     """Записывает одну запись в TXT или CSV."""
     if file_format == ".csv":
-        writer = csv.writer(
-            outfile,
-            delimiter=";",
-            lineterminator="\n",
-        )
-        writer.writerow(record)
-
+        csv.writer(outfile, delimiter=";", lineterminator="\r\n").writerow(record)
     elif file_format == ".txt":
         outfile.write(record + "\n")
-
     else:
         raise ValueError("Неподдерживаемый формат файла")
 
 
+def _merge_files(paths, output, reverse, key):
+    """Держит в куче не более одной текущей записи от каждой серии."""
+    with ExitStack() as stack:
+        inputs = [stack.enter_context(closing(read_records(p))) for p in paths]
+        with output.open("w", encoding="utf-8", newline="") as outfile:
+            for record in heapq.merge(*inputs, key=key, reverse=reverse):
+                write_record(outfile, record, output.suffix.lower())
+
+
 def merge_file(
-    first: Path,
-    second: Path,
-    output: Path,
-    reverse: bool = False,
-    key: Optional[Callable] = None,  # noqa: UP045
+    first: Path, second: Path, output: Path, reverse=False, key=None
 ) -> None:
-    """Сливает два отсортированных текстовых файла."""
-    file_format = first.suffix.lower()
-
-    if file_format != second.suffix.lower():
-        raise ValueError("Форматы входных файлов должны совпадать")
-
-    if file_format != output.suffix.lower():
-        raise ValueError("Формат выходного файла должен совпадать")
-
-    if output.resolve() in (first.resolve(), second.resolve()):
+    """Сливает два отсортированных файла без заголовков в третий."""
+    paths = [Path(first), Path(second)]
+    output = Path(output)
+    if any(p.suffix.lower() != output.suffix.lower() for p in paths):
+        raise ValueError("Форматы файлов должны совпадать")
+    if output.exists() and any(output.samefile(p) for p in paths):
         raise ValueError("Выходной файл не должен совпадать с входными")
+    _merge_files(paths, output, reverse, key)
 
-    with (
-        closing(read_records(first)) as file1,
-        closing(read_records(second)) as file2,
-        open(output, "w", encoding="utf-8", newline="") as outfile,
-    ):
-        line1 = next(file1, None)
-        line2 = next(file2, None)
 
-        while line1 is not None and line2 is not None:
-            if key is not None:
-                value1 = key(line1)
-                value2 = key(line2)
-            else:
-                value1 = line1
-                value2 = line2
+def _blocks(records, limit):
+    """Оценивает память списка, записей и строк внутри CSV-записей."""
+    block = []
+    used = 0
+    for record in records:
+        size = getsizeof(record)
+        if isinstance(record, list):
+            size += sum(map(getsizeof, record))
+        block.append(record)
+        if len(block) > 1 and used + size + getsizeof(block) > limit:
+            block.pop()
+            yield block
+            block = [record]
+            used = 0
+        used += size
+    if block:
+        yield block
 
-            if (not reverse and value1 <= value2) or (reverse and value1 >= value2):
-                write_record(outfile, line1, file_format)
-                line1 = next(file1, None)
-            else:
-                write_record(outfile, line2, file_format)
-                line2 = next(file2, None)
 
-        while line1 is not None:
-            write_record(outfile, line1, file_format)
-            line1 = next(file1, None)
+def _write_block(block, path, reverse, key):
+    """Сортирует один блок в памяти и выгружает его на диск."""
+    block.sort(key=key, reverse=reverse)
+    with path.open("w", encoding="utf-8", newline="") as outfile:
+        for record in block:
+            write_record(outfile, record, path.suffix)
+    return path
 
-        while line2 is not None:
-            write_record(outfile, line2, file_format)
-            line2 = next(file2, None)
+
+@dataclass
+class _Runs:
+    """Параметры и имена временных серий одной сортировки."""
+
+    directory: Path
+    suffix: str
+    reverse: bool
+    key: Callable | None
+    nflows: int
+    limit: int | None
+
+    def __post_init__(self):
+        """Проверяет ограничения и создаёт каталог для серий."""
+        if self.nflows < 1 or (self.limit is not None and self.limit < 1):
+            raise ValueError(
+                "Количество потоков и размер блока должны быть положительными"
+            )
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.indices = count()
+
+    def path(self):
+        """Выдаёт следующее имя серии."""
+        while True:
+            path = self.directory / f"run_{next(self.indices)}{self.suffix}"
+            if not path.exists():
+                return path
+
+    def sorted_blocks(self, records):
+        """Ограничивает число отправленных в пул блоков числом потоков."""
+        paths = []
+        pending = deque()
+        with ThreadPoolExecutor(self.nflows) as pool:
+            for block in _blocks(records, self.limit or DEFAULT_BLOCK):
+                pending.append(
+                    pool.submit(
+                        _write_block, block, self.path(), self.reverse, self.key
+                    )
+                )
+                if len(pending) == self.nflows:
+                    paths.append(pending.popleft().result())
+            paths.extend(task.result() for task in pending)
+        return paths
+
+    def natural(self, records):
+        """Начинает новую серию при нарушении порядка, сразу записывая строки."""
+        paths = []
+        previous = None
+        outfile = None
+        with ExitStack() as stack:
+            for record in records:
+                value = self.key(record) if self.key is not None else record
+                if outfile is None or (
+                    previous < value if self.reverse else value < previous
+                ):
+                    stack.close()
+                    paths.append(self.path())
+                    outfile = stack.enter_context(
+                        paths[-1].open("w", encoding="utf-8", newline="")
+                    )
+                write_record(outfile, record, self.suffix)
+                previous = value
+        return paths
+
+    def merge(self, paths):
+        """Удаляет использованные серии после успешного слияния."""
+        if len(paths) == 1:
+            return paths[0]
+        output = self.path()
+        _merge_files(paths, output, self.reverse, self.key)
+        for path in paths:
+            path.unlink()
+        return output
+
+    def balanced(self, paths, ways):
+        """За проход объединяет соседние группы из не более чем ways серий."""
+        with ThreadPoolExecutor(self.nflows) as pool:
+            while len(paths) > 1:
+                groups = (paths[i : i + ways] for i in range(0, len(paths), ways))
+                paths = list(pool.map(self.merge, groups))
+        return paths[0]
+
+    def planned(self, paths, plan):
+        """Назначает серии листьям слева направо для устойчивости при равных ключах."""
+        source = iter(paths)
+
+        def execute(node):
+            """Пустые места в распределении заменяет фиктивными сериями."""
+            if node is None:
+                return next(source, None)
+            group = [execute(child) for child in node]
+            real = [path for path in group if path is not None]
+            return self.merge(real) if real else None
+
+        return execute(plan)
+
+    def finish(self, parts, algorithm, nways):
+        """Выбирает схему слияния готовых серий."""
+        if not parts:
+            return None
+        if algorithm == "polyphase":
+            return self.planned(parts, _polyphase_plan(len(parts)))
+        if algorithm == "cascade":
+            return self.planned(parts, _cascade_plan(len(parts)))
+        return self.balanced(parts, nways)
+
+
+def split_sorted_runs(
+    src: Path, temp_dir: Path, reverse=False, key=None, bsize=None, nflows=1
+) -> list[Path]:
+    """Разбивает файл без заголовка на отсортированные блоки размером до bsize байт."""
+    src = Path(src)
+    runs = _Runs(Path(temp_dir), src.suffix.lower(), reverse, key, nflows, bsize)
+    with closing(read_records(src)) as records:
+        return runs.sorted_blocks(records)
 
 
 def split_natural_runs(
-    src: Path,
-    temp_dir: Path,
-    reverse: bool = False,
-    key: Optional[Callable] = None,  # noqa: UP045
+    src: Path, temp_dir: Path, reverse=False, key=None
 ) -> list[Path]:
-    """Разбивает исходный файл на естественные серии."""
-    paths = []
-    run_index = 0
-    file_format = src.suffix.lower()
+    """Разбивает файл без заголовка на максимальные упорядоченные серии."""
+    src = Path(src)
+    runs = _Runs(Path(temp_dir), src.suffix.lower(), reverse, key, 1, None)
+    with closing(read_records(src)) as records:
+        return runs.natural(records)
 
-    with closing(read_records(src)) as infile:
-        previous = next(infile, None)
 
-        if previous is None:
-            return paths
+def _polyphase_plan(total):
+    """Строит дерево слияний для трёх лент с распределением Фибоначчи."""
+    large, small = 1, 0
+    while large + small < total:
+        large, small = large + small, large
+    first, second = deque([None] * large), deque([None] * small)
+    while second:
+        output = deque()
+        while second:
+            output.append((first.popleft(), second.popleft()))
+        first, second = output, first
+    return first[0]
 
-        temp_dir.mkdir(parents=True, exist_ok=True)
 
-        path = temp_dir / f"run_{run_index}{file_format}"
-        paths.append(path)
+def _cascade_plan(total):
+    """Планирует каскады на четырёх лентах, уменьшая число входов от 3 до 1."""
+    sizes = (1, 0, 0)
+    while sum(sizes) < total:
+        sizes = (sum(sizes), sizes[0] + sizes[1], sizes[0])
+    tapes = [deque([None] * size) for size in sizes]
+    while tapes[1]:
+        outputs = []
+        while tapes:
+            output = deque()
+            while tapes[-1]:
+                output.append(tuple(tape.popleft() for tape in tapes))
+            outputs.append(output)
+            tapes.pop()
+        tapes = outputs
+    return tapes[0][0]
 
-        outfile = open(path, "w", encoding="utf-8", newline="")  # noqa: SIM115
 
-        try:
-            write_record(outfile, previous, file_format)
+def _paths(src, output):
+    """Проверяет форматы и выбирает место сохранения результата."""
+    paths = [Path(src)] if isinstance(src, (str, Path)) else list(map(Path, src))
+    if not paths:
+        raise ValueError("Не указаны входные файлы")
+    if output is None and len(paths) > 1:
+        raise ValueError("Для нескольких файлов укажите выходной файл")
+    target = paths[0] if output is None else Path(output)
+    suffix = target.suffix.lower()
+    if suffix not in (".txt", ".csv") or any(p.suffix.lower() != suffix for p in paths):
+        raise ValueError("Все файлы должны быть одного формата TXT или CSV")
+    if (
+        output is not None
+        and target.exists()
+        and any(target.samefile(p) for p in paths)
+    ):
+        raise ValueError("Для сортировки на месте не указывайте output")
+    return paths, target
 
-            for current in infile:
-                if key is not None:
-                    previous_value = key(previous)
-                    current_value = key(current)
-                else:
-                    previous_value = previous
-                    current_value = current
 
-                if (not reverse and current_value < previous_value) or (
-                    reverse and current_value > previous_value
-                ):
-                    outfile.close()
+def _column_key(paths, key):
+    """Возвращает функцию сравнения по столбцу и необязательный заголовок."""
+    if paths[0].suffix.lower() == ".txt":
+        if key is not None and not callable(key):
+            raise ValueError("Для TXT ключ должен быть функцией")
+        return key, None
+    if callable(key):
+        return key, None
+    header = None
+    if isinstance(key, str):
+        for path in paths:
+            with closing(read_records(path)) as records:
+                header = next(records, None)
+            if header is not None:
+                break
+        if header is None:
+            return None, None
+        if key not in header:
+            raise ValueError(f"Нет столбца {key!r} в заголовке CSV")
+        key = header.index(key)
+    if not isinstance(key, int) or key < 0:
+        raise ValueError("Для CSV укажите имя столбца, индекс с нуля или функцию")
 
-                    run_index += 1
-                    path = temp_dir / f"run_{run_index}{file_format}"
-                    paths.append(path)
+    def column(row):
+        """Проверяет наличие требуемого поля в каждой записи."""
+        if key >= len(row):
+            raise ValueError(f"В записи CSV отсутствует столбец с индексом {key}")
+        return row[key]
 
-                    outfile = open(path, "w", encoding="utf-8", newline="")  # noqa: SIM115
+    return column, header
 
-                write_record(outfile, current, file_format)
-                previous = current
 
-        finally:
-            outfile.close()
+def _records(paths, header):
+    """Последовательно читает файлы, пропуская совпадающие заголовки."""
+    for path in paths:
+        with closing(read_records(path)) as records:
+            if header is not None and next(records, header) != header:
+                raise ValueError(f"Заголовок CSV не совпадает в файле {path}")
+            yield from records
 
-    return paths
+
+def _save(result, target, directory, header):
+    """Подменяет файл только после успешной записи всего результата."""
+    if result is None or header is not None:
+        staged = directory / "result"
+        with staged.open("w", encoding="utf-8", newline="") as outfile:
+            if header is not None:
+                write_record(outfile, header, ".csv")
+            if result is not None:
+                with result.open("r", encoding="utf-8", newline="") as infile:
+                    copyfileobj(infile, outfile)
+        result = staged
+    result.replace(target)
+
+
+def _sort(src, output, reverse, key, nflows, bsize, algorithm, nways=2):
+    """Выполняет разбиение, слияние и сохранение на одном диске."""
+    if nways < 2:
+        raise ValueError("Количество путей должно быть не меньше двух")
+    paths, target = _paths(src, output)
+    key, header = _column_key(paths, key)
+    with TemporaryDirectory(dir=target.parent) as temp:
+        runs = _Runs(Path(temp), target.suffix.lower(), reverse, key, nflows, bsize)
+        with closing(_records(paths, header)) as records:
+            if algorithm == "natural":
+                parts = runs.natural(records)
+            else:
+                parts = runs.sorted_blocks(records)
+        _save(runs.finish(parts, algorithm, nways), target, runs.directory, header)
 
 
 def natural_merge_sort(
-    src: Path,
-    output: Optional[Path] = None,
+    src: Source,
+    output: PathType | None = None,
     reverse: bool = False,
-    key: Optional[Callable] = None,
-):
-    """Метод естественного слияния."""
-    file_format = src.suffix.lower()
-    run_index = 0
-
-    with TemporaryDirectory() as temp_dir:
-        directory = Path(temp_dir)
-
-        run_paths = split_natural_runs(src, directory, reverse, key)
-
-        if len(run_paths) <= 0:
-            return []
-
-        while len(run_paths) > 1:
-            new_paths = []
-
-            for i in range(0, len(run_paths), 2):
-                first = run_paths[i]
-                if i + 1 < len(run_paths):
-                    second = run_paths[i + 1]
-
-                    path = directory / f"merge_{run_index}{file_format}"
-
-                    merge_file(
-                        first=first,
-                        second=second,
-                        output=path,
-                        reverse=reverse,
-                        key=key,
-                    )
-
-                    new_paths.append(path)
-                    run_index += 1
-                else:
-                    new_paths.append(first)
-
-            run_paths = new_paths
+    key: Key = None,
+    nflows: int = 1,
+    bsize: int | None = None,
+) -> None:
+    """Естественное слияние."""
+    _sort(src, output, reverse, key, nflows, bsize, "natural")
 
 
-# a = split_natural_runs(Path("test.csv"), Path("test_dir"), key=itemgetter(0))
+def balanced_merge_sort(
+    src: Source,
+    output: PathType | None = None,
+    reverse: bool = False,
+    key: Key = None,
+    nflows: int = 1,
+    bsize: int | None = None,
+) -> None:
+    """Двухпутевое сбалансированное слияние отсортированных блоков."""
+    _sort(src, output, reverse, key, nflows, bsize, "balanced")
+
+
+def multiway_merge_sort(
+    src: Source,
+    output: PathType | None = None,
+    reverse: bool = False,
+    key: Key = None,
+    nflows: int = 1,
+    bsize: int | None = None,
+    nways: int = 4,
+) -> None:
+    """Метод N-путевое."""
+    _sort(src, output, reverse, key, nflows, bsize, "multiway", nways)
+
+
+def polyphase_merge_sort(
+    src: Source,
+    output: PathType | None = None,
+    reverse: bool = False,
+    key: Key = None,
+    nflows: int = 1,
+    bsize: int | None = None,
+) -> None:
+    """Многофазная сортировка."""
+    _sort(src, output, reverse, key, nflows, bsize, "polyphase")
+
+
+def cascade_merge_sort(
+    src: Source,
+    output: PathType | None = None,
+    reverse: bool = False,
+    key: Key = None,
+    nflows: int = 1,
+    bsize: int | None = None,
+) -> None:
+    """Каскадное слияние."""
+    _sort(src, output, reverse, key, nflows, bsize, "cascade")
+
+
+my_sort = multiway_merge_sort

@@ -1,2 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
 test.csv
 test.txt
+/test_dir/
+/result.txt
+/result.csv
